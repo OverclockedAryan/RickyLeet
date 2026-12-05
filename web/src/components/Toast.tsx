@@ -9,21 +9,34 @@ const icons = { info: Info, success: CircleCheck, warning: TriangleAlert, error:
 const exitMs = 220;
 let nextId = 0;
 
+/** Warnings and errors stay until the visitor dismisses them. */
+export const isPersistent = (tone: ToastTone) => tone === 'warning' || tone === 'error';
+
 /**
- * A short stack of notifications, so a success never hides a warning or error raised alongside it.
- * Repeating a message that is already on screen keeps it in place instead of replaying its entrance.
+ * Adds a toast to the stack. A message already on screen stays in place instead of replaying its
+ * entrance. Past `limit`, the oldest earlier info or success toasts make room; warnings and errors
+ * are never pushed out, so the stack can briefly exceed `limit` when they fill it.
  */
+export function addToast(list: ToastMessage[], toast: ToastMessage, limit: number): ToastMessage[] {
+  if (list.some(item => item.message === toast.message && !item.closing)) return list;
+  const next = [...list, toast];
+  const visible = () => next.filter(item => !item.closing).length;
+  while (visible() > limit) {
+    const oldest = next.findIndex(item => item !== toast && !item.closing && !isPersistent(item.tone));
+    if (oldest < 0) break;
+    next.splice(oldest, 1);
+  }
+  return next;
+}
+
+/** A short stack of notifications, so a success never hides a warning or error raised alongside it. */
 export function useToasts(limit = 3) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const dismiss = useCallback((id: number) => {
     setToasts(list => list.map(toast => toast.id === id ? { ...toast, closing: true } : toast));
     window.setTimeout(() => setToasts(list => list.filter(toast => toast.id !== id)), prefersReducedMotion() ? 0 : exitMs);
   }, []);
-  const notify = useCallback((message: string, tone: ToastTone = 'info') => setToasts(list => {
-    if (list.some(toast => toast.message === message && !toast.closing)) return list;
-    const next = [...list, { id: ++nextId, message, tone }];
-    return next.length > limit ? next.slice(-limit) : next;
-  }), [limit]);
+  const notify = useCallback((message: string, tone: ToastTone = 'info') => setToasts(list => addToast(list, { id: ++nextId, message, tone }, limit)), [limit]);
   return { toasts, notify, dismiss };
 }
 
@@ -39,7 +52,7 @@ export function ToastStack({ toasts, onDismiss }: { toasts: ToastMessage[]; onDi
 
 function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss: (id: number) => void }) {
   const Icon = icons[toast.tone];
-  const persistent = toast.tone === 'warning' || toast.tone === 'error';
+  const persistent = isPersistent(toast.tone);
   const dismiss = () => onDismiss(toast.id);
   // The shell collapses its height on exit so the toasts below close the gap smoothly.
   return <div className={`toast-shell${toast.closing ? ' closing' : ''}`} inert={!!toast.closing}>
