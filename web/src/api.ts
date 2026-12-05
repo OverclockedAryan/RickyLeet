@@ -14,10 +14,28 @@ function writeState(value: unknown) {
 }
 export const browserStorageFailed = () => storageFailed;
 
+// Thrown by a request that a newer request with the same coalesce key replaced before it was sent.
+export class SupersededError extends Error {
+  constructor() { super('Replaced by a newer request'); this.name = 'SupersededError'; }
+}
+const waiting = new Map<string, { superseded: boolean }>();
+
 // Requests run one at a time so a slower response can never overwrite newer saved data.
+// A request with a coalesce key replaces an earlier one with that key that has not been sent yet,
+// so obsolete searches never pile up ahead of feedback or settings requests.
 let queue: Promise<unknown> = Promise.resolve();
-export function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export function api<T>(path: string, method = 'GET', body?: unknown, coalesce?: string): Promise<T> {
+  const ticket = { superseded: false };
+  if (coalesce) {
+    const previous = waiting.get(coalesce);
+    if (previous) previous.superseded = true;
+    waiting.set(coalesce, ticket);
+  }
   const send = async () => {
+    if (coalesce) {
+      if (waiting.get(coalesce) === ticket) waiting.delete(coalesce);
+      if (ticket.superseded) throw new SupersededError();
+    }
     const state = method === 'GET' ? undefined : readState();
     const payload = state === undefined ? body : { ...(body as Record<string, unknown> | undefined), visitorState: state };
     const response = await fetch(`/api${path}`, { method, headers: { 'content-type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload) });
@@ -32,5 +50,5 @@ export function api<T>(path: string, method = 'GET', body?: unknown): Promise<T>
 }
 export const bootstrap = () => api<Bootstrap>('/bootstrap', 'POST');
 export const search = (filters: SearchFilters) => api<SearchResponse>('/search', 'POST', filters);
-export const searchCached = (filters: SearchFilters) => api<SearchResponse>('/search/cached', 'POST', filters);
+export const searchCached = (filters: SearchFilters) => api<SearchResponse>('/search/cached', 'POST', filters, 'search/cached');
 export const saveSettings = (settings: Settings) => api<Settings>('/settings', 'PUT', settings);

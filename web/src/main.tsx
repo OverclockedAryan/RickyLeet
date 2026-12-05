@@ -4,12 +4,12 @@ import { RefreshCw, Settings2, X } from 'lucide-react';
 import type { SearchFilters, SearchResponse, Settings } from '../../shared/types';
 import { api, bootstrap, browserStorageFailed, saveSettings, search, searchCached, type Bootstrap } from './api';
 import { Filters } from './components/Filters';
-import { ProblemList, type Feedback } from './components/ProblemList';
+import { ProblemList, type Feedback, type Leaving } from './components/ProblemList';
 import { SettingsPanel } from './components/SettingsPanel';
 import { AppSkeleton } from './components/Skeleton';
 import { Summary } from './components/Summary';
-import { Toast, type ToastMessage, type ToastTone } from './components/Toast';
-import { errorText, useFlip, wait } from './hooks';
+import { ToastStack, useToasts } from './components/Toast';
+import { errorText, prefersReducedMotion, useFlip, wait } from './hooks';
 import './style.css';
 
 function parseImport(content: string, name: string): string[] {
@@ -25,7 +25,6 @@ function parseImport(content: string, name: string): string[] {
 }
 
 const hasFilters = (filters: SearchFilters) => !!(filters.query?.trim() || filters.tags?.length || filters.difficulties?.length);
-let toastId = 0;
 
 function App() {
   const [data, setData] = useState<Bootstrap | null>(null);
@@ -38,17 +37,17 @@ function App() {
   const [action, setAction] = useState<'sync' | 'save' | 'session' | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [leaving, setLeaving] = useState<ReadonlyMap<string, Feedback>>(new Map());
-  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [leaving, setLeaving] = useState<Leaving>(new Map());
+  const [listError, setListError] = useState('');
   const [catalogStatus, setCatalogStatus] = useState('');
+  const { toasts, notify, dismiss: dismissToast } = useToasts();
   const latestLoad = useRef(0);
   const searchTimer = useRef(0);
+  // The filters on screen right now, for reloads that start after an await.
+  const filtersRef = useRef<SearchFilters>({});
   const flip = useFlip<HTMLDivElement>();
   const busy = action !== null;
 
-  // Repeating the message on screen keeps it in place instead of replaying its entrance.
-  const notify = useCallback((message: string, tone: ToastTone = 'info') => setToast(current => current?.message === message ? current : { id: ++toastId, message, tone }), []);
-  const dismissToast = useCallback(() => setToast(null), []);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
 
@@ -62,12 +61,19 @@ function App() {
       if (id !== latestLoad.current) return;
       flip.capture();
       setResults(value);
+      setListError('');
+      // Every request behind this one in the queue started after any saved Solved or Skip, so its
+      // results already account for those rows and their exclusions can be released.
+      setLeaving(current => [...current.values()].some(entry => entry.saved) ? new Map([...current].filter(([, entry]) => !entry.saved)) : current);
       setData(current => current ? { ...current, profile: value.profile, model: value.model, syncStatus: value.syncStatus, catalogCount: value.catalogCount } : current);
       if (value.syncError) notify(`LeetCode sync failed. Using saved data: ${value.syncError}`, 'warning');
       if (browserStorageFailed()) notify('This browser is blocking site storage, so your RickyLeet progress will be lost when this tab closes.', 'warning');
-    } catch (error) { if (id === latestLoad.current) notify(errorText(error), 'error'); }
+    } catch (error) {
+      if (id === latestLoad.current) { setListError(errorText(error)); notify(errorText(error), 'error'); }
+    }
     finally { if (id === latestLoad.current) { setLoading(false); setRefreshing(false); } }
   }, [flip, notify]);
+  const reload = useCallback((remote = false) => load(filtersRef.current, remote), [load]);
 
   useLayoutEffect(() => flip.play(), [results, flip]);
 
@@ -79,6 +85,7 @@ function App() {
   })(); }, [load, notify]);
 
   const applyFilters = (next: SearchFilters, delay = 0) => {
+    filtersRef.current = next;
     setFilters(next);
     window.clearTimeout(searchTimer.current);
     if (delay) searchTimer.current = window.setTimeout(() => void load(next), delay);
@@ -87,28 +94,32 @@ function App() {
   const filterByTag = (tag: string) => {
     applyFilters({ ...filters, tags: filters.tags?.[0] === tag ? [] : [tag] });
     const controls = document.querySelector('.controls');
-    if (controls && controls.getBoundingClientRect().top < 0) document.querySelector('.discovery')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (controls && controls.getBoundingClientRect().top < 0) document.querySelector('.discovery')?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
   };
 
   const sync = async () => {
     setAction('sync');
     try {
       const status = await api<{ newSolves: number; error: string }>('/sync', 'POST');
-      await load(filters);
+      await reload();
       if (status.error) notify(`Saved data retained: ${status.error}`, 'warning');
       else notify(`Sync complete. ${status.newSolves} new verified solves.`, 'success');
     } catch (error) { notify(errorText(error), 'error'); }
     finally { setAction(null); }
   };
-  // The row collapses right away; the list refreshes once the server has the change.
+  // The row collapses right away. If saving fails it comes back at once; once saved it stays hidden
+  // until results requested after the save replace the list, even if this refresh is superseded.
   const feedback = async (slug: string, kind: Feedback) => {
-    setLeaving(current => new Map(current).set(slug, kind));
-    try {
-      await Promise.all([api('/feedback', 'POST', { slug, action: kind }), wait(360)]);
-      await load(filters);
-      notify(kind === 'solved' ? data?.hosted ? 'Solve saved in this browser.' : 'Solve saved locally.' : 'Skipped for 30 days.', 'success');
-    } catch (error) { notify(errorText(error), 'error'); }
-    finally { setLeaving(current => { const next = new Map(current); next.delete(slug); return next; }); }
+    setLeaving(current => new Map(current).set(slug, { action: kind, saved: false }));
+    try { await Promise.all([api('/feedback', 'POST', { slug, action: kind }), wait(360)]); }
+    catch (error) {
+      setLeaving(current => { const next = new Map(current); next.delete(slug); return next; });
+      notify(errorText(error), 'error');
+      return;
+    }
+    setLeaving(current => new Map(current).set(slug, { action: kind, saved: true }));
+    await reload();
+    notify(kind === 'solved' ? data?.hosted ? 'Solve saved in this browser.' : 'Solve saved locally.' : 'Skipped for 30 days.', 'success');
   };
   const save = async () => {
     if (!draft) return;
@@ -118,7 +129,7 @@ function App() {
       const fresh = await bootstrap(); setData(fresh); setSettingsOpen(false);
       notify('Profile settings saved.', 'success');
       // Pull the saved username's LeetCode data now instead of waiting for the next refresh.
-      await load(filters, true);
+      await reload(true);
     } catch (error) { notify(errorText(error), 'error'); }
     finally { setAction(null); }
   };
@@ -136,7 +147,7 @@ function App() {
         try {
           const job = await api<Bootstrap['catalogJob']>('/catalog/status');
           setCatalogStatus(job.running ? `Loading ${job.loaded} problems…` : job.error || `Catalog updated: ${job.loaded} problems`);
-          if (!job.running) { window.clearInterval(poll); const fresh = await bootstrap(); setData(fresh); await load(filters); }
+          if (!job.running) { window.clearInterval(poll); const fresh = await bootstrap(); setData(fresh); await reload(); }
         } catch { window.clearInterval(poll); setCatalogStatus('Catalog refresh failed. Saved catalog is available.'); }
       }, 2000);
     } catch (error) { setCatalogStatus(errorText(error)); }
@@ -146,10 +157,10 @@ function App() {
     try {
       const result = await api<{ hasSession: boolean; newSolves?: number }>('/session', 'POST', { session });
       setDraft(current => current && { ...current, hasSession: result.hasSession });
-      await load(filters);
+      await reload();
       const found = result.newSolves === undefined ? '' : ` ${result.newSolves} more solved problems identified.`;
       notify(data?.hosted ? `Full history imported.${found} Your cookie was not saved.` : `Session saved locally.${found}`, 'success');
-    } catch (error) { await load(filters); notify(errorText(error), 'error'); }
+    } catch (error) { await reload(); notify(errorText(error), 'error'); }
     finally { setSession(''); setAction(null); }
   };
   const clearSession = () => void api('/session', 'POST', { session: '' }).then(() => notify('Saved session cleared.', 'success'), error => notify(errorText(error), 'error'));
@@ -157,12 +168,12 @@ function App() {
     try {
       const slugs = parseImport(await file.text(), file.name);
       const result = await api<{ imported: number; ignored: number }>('/import', 'POST', { slugs });
-      await load(filters);
+      await reload();
       notify(`Imported ${result.imported} solves; ${result.ignored} entries ignored.`, 'success');
     } catch (error) { notify(errorText(error), 'error'); }
   };
 
-  const toastView = <Toast toast={toast} onDismiss={dismissToast}/>;
+  const toastView = <ToastStack toasts={toasts} onDismiss={dismissToast}/>;
   if (!data) return <><AppSkeleton failed={bootFailed}/>{toastView}</>;
 
   const profile = results?.profile ?? data.profile;
@@ -189,19 +200,19 @@ function App() {
       <section className="discovery">
         <div className="section-head">
           <div><span className="label">YOUR NEXT STEP</span><h2>Recommended problems</h2></div>
-          <button className="button primary" disabled={busy || refreshing} aria-busy={refreshing} onClick={() => void load(filters, true)}>
+          <button className="button primary" disabled={busy || refreshing} aria-busy={refreshing} onClick={() => void reload(true)}>
             <RefreshCw size={15} className={refreshing ? 'spin' : ''}/>{refreshing ? 'Updating…' : 'Refresh recommendations'}
           </button>
         </div>
         <Filters filters={filters} tags={data.tags} onChange={applyFilters}/>
         <div className="list-meta">
-          <span key={recommendations ? `${recommendations.length}-${data.catalogCount}` : 'loading'} className="swap">
-            {recommendations ? `${recommendations.length} unsolved suggestions from ${data.catalogCount.toLocaleString()} cached problems` : 'Finding your next problems…'}
+          <span key={recommendations ? `${recommendations.length}-${data.catalogCount}` : listError && !loading ? 'failed' : 'loading'} className="swap">
+            {recommendations ? `${recommendations.length} unsolved suggestions from ${data.catalogCount.toLocaleString()} cached problems` : listError && !loading ? 'Suggestions are unavailable right now' : 'Finding your next problems…'}
           </span>
           {filtered && <button className="link-button" onClick={() => applyFilters({})}><X size={13}/> Clear filters</button>}
         </div>
-        <ProblemList items={recommendations} listRef={flip.ref} leaving={leaving} loading={loading} activeTag={filters.tags?.[0]} catalogEmpty={!data.catalogCount}
-          onFeedback={(slug, kind) => void feedback(slug, kind)} onTag={filterByTag} onClearFilters={filtered ? () => applyFilters({}) : undefined}/>
+        <ProblemList items={recommendations} listRef={flip.ref} leaving={leaving} loading={loading} error={listError} activeTag={filters.tags?.[0]} catalogEmpty={!data.catalogCount}
+          onFeedback={(slug, kind) => void feedback(slug, kind)} onTag={filterByTag} onRetry={() => void reload()} onClearFilters={filtered ? () => applyFilters({}) : undefined}/>
       </section>
     </main>
     <SettingsPanel open={settingsOpen} onClose={closeSettings} hosted={data.hosted} savedUsername={data.settings.username} catalogCount={data.catalogCount} catalogStatus={catalogStatus}

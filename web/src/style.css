@@ -386,6 +386,8 @@ svg { flex-shrink: 0; }
   animation: rise .4s var(--ease-out);
 }
 .empty p { margin: 0; font-size: 13px; }
+.empty.failed { border-color: #5a2e35; color: var(--hard-fg); }
+.empty.failed p { color: var(--muted); }
 
 /* Skeletons */
 .sk { display: block; border-radius: 5px; background: var(--elevated); animation: pulse 1.4s ease-in-out infinite; }
@@ -441,7 +443,12 @@ svg { flex-shrink: 0; }
 .settings-dialog .warning { padding: 10px; border: 1px solid var(--warn-border); background: var(--warn-bg); color: var(--warn-fg); border-radius: 8px; }
 
 /* Toasts */
-.toast-region { position: fixed; right: 20px; bottom: 20px; z-index: 40; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; max-width: min(420px, calc(100vw - 32px)); }
+/* The padding inside each clip leaves room for the shadow, so the region sits 8px further out. */
+.toast-region { position: fixed; right: 12px; bottom: 11px; z-index: 40; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; width: min(436px, calc(100vw - 16px)); }
+.toast-shell { display: grid; grid-template-rows: 1fr; max-width: 100%; transition: grid-template-rows 220ms var(--ease-out); }
+.toast-shell.closing { grid-template-rows: 0fr; }
+.toast-clip { min-height: 0; overflow: hidden; }
+.toast-pad { padding: 5px 8px 9px; }
 .toast {
   --tone: var(--blue-text);
   pointer-events: auto;
@@ -456,10 +463,10 @@ svg { flex-shrink: 0; }
   padding: 11px 11px 12px 13px;
   font-size: 13px;
   line-height: 1.45;
-  box-shadow: 0 8px 24px #0008;
+  box-shadow: 0 4px 12px #0007;
   animation: toast-in var(--slow) var(--ease-out);
 }
-.toast.closing { animation: toast-out 200ms ease-in forwards; }
+.toast-shell.closing .toast { animation: toast-out 200ms ease-in forwards; }
 @keyframes toast-in { from { opacity: 0; translate: 0 14px; scale: .97; } }
 @keyframes toast-out { to { opacity: 0; translate: 0 8px; scale: .98; } }
 .toast.success { --tone: var(--easy-fg); }
@@ -504,7 +511,7 @@ svg { flex-shrink: 0; }
   .row-side { flex-direction: column; align-items: stretch; gap: 10px; }
   .chance { width: 100%; }
   .row-actions button, .row-actions a { flex: 1; justify-content: center; }
-  .toast-region { left: 12px; right: 12px; bottom: 12px; max-width: none; align-items: stretch; }
+  .toast-region { left: 4px; right: 4px; bottom: 3px; width: auto; align-items: stretch; }
   .boot-error { flex-direction: column; align-items: stretch; }
 }
 

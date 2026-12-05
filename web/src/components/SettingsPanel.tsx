@@ -60,6 +60,9 @@ export function SettingsPanel(props: Props) {
 
   if (!mounted || !draft) return null;
   const section = (n: number) => ({ '--n': n } as CSSProperties);
+  // The server always syncs the saved profile, so syncing waits until the field matches it.
+  const savedName = props.savedUsername.trim();
+  const unsaved = draft.username.trim() !== savedName;
   return <div className={`dialog-backdrop${closing ? ' closing' : ''}`} onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section ref={panel} className="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title" inert={closing}>
       <div className="dialog-head">
@@ -72,7 +75,7 @@ export function SettingsPanel(props: Props) {
         {hosted && <p>Your username and progress are saved only in this browser. The server keeps nothing between requests, and other visitors never see your data.</p>}
         <div className="setting-actions">
           <button type="submit" className="button primary" disabled={busy}>{action === 'save' && <RefreshCw size={14} className="spin"/>}{action === 'save' ? 'Saving…' : 'Save profile'}</button>
-          <button type="button" className="button subtle" disabled={busy || !draft.username} onClick={props.onSync}><RefreshCw size={14} className={action === 'sync' ? 'spin' : ''}/>{action === 'sync' ? 'Syncing…' : 'Sync now'}</button>
+          <button type="button" className="button subtle" disabled={busy || !savedName || unsaved} title={unsaved ? 'Save this username before syncing' : undefined} onClick={props.onSync}><RefreshCw size={14} className={action === 'sync' ? 'spin' : ''}/>{action === 'sync' ? 'Syncing…' : 'Sync now'}</button>
         </div>
       </form>
 

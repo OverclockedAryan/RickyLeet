@@ -1,29 +1,57 @@
-import { useRef } from 'react';
+import { useCallback, useState } from 'react';
 import { CircleAlert, CircleCheck, Info, TriangleAlert, X } from 'lucide-react';
-import { usePresence } from '../hooks';
+import { prefersReducedMotion } from '../hooks';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'error';
-export type ToastMessage = { id: number; message: string; tone: ToastTone };
+export type ToastMessage = { id: number; message: string; tone: ToastTone; closing?: boolean };
 
 const icons = { info: Info, success: CircleCheck, warning: TriangleAlert, error: CircleAlert };
+const exitMs = 220;
+let nextId = 0;
+
+/**
+ * A short stack of notifications, so a success never hides a warning or error raised alongside it.
+ * Repeating a message that is already on screen keeps it in place instead of replaying its entrance.
+ */
+export function useToasts(limit = 3) {
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const dismiss = useCallback((id: number) => {
+    setToasts(list => list.map(toast => toast.id === id ? { ...toast, closing: true } : toast));
+    window.setTimeout(() => setToasts(list => list.filter(toast => toast.id !== id)), prefersReducedMotion() ? 0 : exitMs);
+  }, []);
+  const notify = useCallback((message: string, tone: ToastTone = 'info') => setToasts(list => {
+    if (list.some(toast => toast.message === message && !toast.closing)) return list;
+    const next = [...list, { id: ++nextId, message, tone }];
+    return next.length > limit ? next.slice(-limit) : next;
+  }), [limit]);
+  return { toasts, notify, dismiss };
+}
 
 /**
  * Info and success toasts dismiss themselves when their timer bar runs out (hovering pauses it);
  * warnings and errors stay until dismissed.
  */
-export function Toast({ toast, onDismiss }: { toast: ToastMessage | null; onDismiss: () => void }) {
-  const last = useRef(toast);
-  if (toast) last.current = toast;
-  const { mounted, closing } = usePresence(!!toast, 200);
-  const shown = toast ?? last.current;
-  const Icon = shown ? icons[shown.tone] : Info;
-  const persistent = shown?.tone === 'warning' || shown?.tone === 'error';
+export function ToastStack({ toasts, onDismiss }: { toasts: ToastMessage[]; onDismiss: (id: number) => void }) {
   return <div className="toast-region" role="status" aria-live="polite">
-    {mounted && shown && <div key={shown.id} className={`toast ${shown.tone}${closing ? ' closing' : ''}`}>
-      <Icon size={16} className="toast-icon" aria-hidden="true"/>
-      <span className="toast-text">{shown.message}</span>
-      <button className="toast-close" onClick={onDismiss} aria-label="Dismiss notification"><X size={15}/></button>
-      {!persistent && !closing && <span className="toast-timer" onAnimationEnd={onDismiss} aria-hidden="true"/>}
-    </div>}
+    {toasts.map(toast => <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss}/>)}
+  </div>;
+}
+
+function ToastItem({ toast, onDismiss }: { toast: ToastMessage; onDismiss: (id: number) => void }) {
+  const Icon = icons[toast.tone];
+  const persistent = toast.tone === 'warning' || toast.tone === 'error';
+  const dismiss = () => onDismiss(toast.id);
+  // The shell collapses its height on exit so the toasts below close the gap smoothly.
+  return <div className={`toast-shell${toast.closing ? ' closing' : ''}`} inert={!!toast.closing}>
+    <div className="toast-clip">
+      <div className="toast-pad">
+        <div className={`toast ${toast.tone}`}>
+          <Icon size={16} className="toast-icon" aria-hidden="true"/>
+          <span className="toast-text">{toast.message}</span>
+          <button className="toast-close" onClick={dismiss} aria-label="Dismiss notification"><X size={15}/></button>
+          {!persistent && !toast.closing && <span className="toast-timer" onAnimationEnd={dismiss} aria-hidden="true"/>}
+        </div>
+      </div>
+    </div>
   </div>;
 }

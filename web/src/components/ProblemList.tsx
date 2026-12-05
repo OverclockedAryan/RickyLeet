@@ -1,31 +1,42 @@
 import type { CSSProperties, Ref } from 'react';
-import { Check, Clock, ExternalLink, SearchX } from 'lucide-react';
+import { Check, CircleAlert, Clock, ExternalLink, RotateCcw, SearchX } from 'lucide-react';
 import type { Recommendation } from '../../../shared/types';
 import { ListSkeleton } from './Skeleton';
 
 export type Feedback = 'solved' | 'skipped';
+/** Rows marked Solved or Skip: `saved` once the server has the change. */
+export type Leaving = ReadonlyMap<string, { action: Feedback; saved: boolean }>;
 
 type Props = {
   items: Recommendation[] | null;
   listRef: Ref<HTMLDivElement>;
-  leaving: ReadonlyMap<string, Feedback>;
+  leaving: Leaving;
   loading: boolean;
+  error: string;
   activeTag?: string;
   catalogEmpty: boolean;
   onFeedback: (slug: string, action: Feedback) => void;
   onTag: (tag: string) => void;
+  onRetry: () => void;
   onClearFilters?: () => void;
 };
 
-export function ProblemList({ items, listRef, leaving, loading, activeTag, catalogEmpty, onFeedback, onTag, onClearFilters }: Props) {
-  if (!items) return <ListSkeleton/>;
+export function ProblemList({ items, listRef, leaving, loading, error, activeTag, catalogEmpty, onFeedback, onTag, onRetry, onClearFilters }: Props) {
+  // The skeleton means a request is pending; a failed first search shows why, with a retry.
+  if (!items) return error && !loading
+    ? <div className="empty failed" role="alert">
+      <CircleAlert size={22} aria-hidden="true"/>
+      <p>Suggestions couldn’t load: {error}</p>
+      <button className="button subtle" onClick={onRetry}><RotateCcw size={14}/> Try again</button>
+    </div>
+    : <ListSkeleton/>;
   if (!items.length) return <div className="empty">
     <SearchX size={22} aria-hidden="true"/>
     <p>{catalogEmpty ? 'Refresh the catalog in Settings to load problems.' : 'No unsolved problems match these filters.'}</p>
     {onClearFilters && <button className="button subtle" onClick={onClearFilters}>Clear filters</button>}
   </div>;
   return <div ref={listRef} className={`problem-list${loading ? ' is-loading' : ''}`} aria-busy={loading}>
-    {items.map((item, index) => <ProblemRow key={item.problem.slug} item={item} index={index} leaving={leaving.get(item.problem.slug)} activeTag={activeTag} onFeedback={onFeedback} onTag={onTag}/>)}
+    {items.map((item, index) => <ProblemRow key={item.problem.slug} item={item} index={index} leaving={leaving.get(item.problem.slug)?.action} activeTag={activeTag} onFeedback={onFeedback} onTag={onTag}/>)}
   </div>;
 }
 
