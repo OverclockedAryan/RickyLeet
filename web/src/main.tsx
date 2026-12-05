@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ExternalLink, RefreshCw, Search, Settings2, X } from 'lucide-react';
-import type { Difficulty, SearchFilters, SearchResponse, Settings } from '../../shared/types';
+import { RefreshCw, Settings2, X } from 'lucide-react';
+import type { SearchFilters, SearchResponse, Settings } from '../../shared/types';
 import { api, bootstrap, browserStorageFailed, saveSettings, search, searchCached, type Bootstrap } from './api';
+import { Filters } from './components/Filters';
+import { ProblemList, type Feedback } from './components/ProblemList';
+import { SettingsPanel } from './components/SettingsPanel';
+import { AppSkeleton } from './components/Skeleton';
+import { Summary } from './components/Summary';
+import { Toast, type ToastMessage, type ToastTone } from './components/Toast';
+import { errorText, useFlip, wait } from './hooks';
 import './style.css';
 
 function parseImport(content: string, name: string): string[] {
@@ -17,67 +24,110 @@ function parseImport(content: string, name: string): string[] {
   return lines.slice(index < 0 ? 0 : 1).map(line => line.split(',')[Math.max(0, index)]?.trim()).filter(Boolean);
 }
 
+const hasFilters = (filters: SearchFilters) => !!(filters.query?.trim() || filters.tags?.length || filters.difficulties?.length);
+let toastId = 0;
+
 function App() {
   const [data, setData] = useState<Bootstrap | null>(null);
+  const [bootFailed, setBootFailed] = useState(false);
   const [results, setResults] = useState<SearchResponse | null>(null);
   const [filters, setFilters] = useState<SearchFilters>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draft, setDraft] = useState<Settings | null>(null);
   const [session, setSession] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [action, setAction] = useState<'sync' | 'save' | 'session' | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [leaving, setLeaving] = useState<ReadonlyMap<string, Feedback>>(new Map());
+  const [toast, setToast] = useState<ToastMessage | null>(null);
   const [catalogStatus, setCatalogStatus] = useState('');
+  const latestLoad = useRef(0);
+  const searchTimer = useRef(0);
+  const flip = useFlip<HTMLDivElement>();
+  const busy = action !== null;
 
+  // Repeating the message on screen keeps it in place instead of replaying its entrance.
+  const notify = useCallback((message: string, tone: ToastTone = 'info') => setToast(current => current?.message === message ? current : { id: ++toastId, message, tone }), []);
+  const dismissToast = useCallback(() => setToast(null), []);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+
+  // Only the newest request may update the list, so fast filter changes never flash stale results.
   const load = useCallback(async (next: SearchFilters, remote = false) => {
-    setBusy(remote);
+    const id = ++latestLoad.current;
+    setLoading(true);
+    if (remote) setRefreshing(true);
     try {
       const value = await (remote ? search(next) : searchCached(next));
+      if (id !== latestLoad.current) return;
+      flip.capture();
       setResults(value);
       setData(current => current ? { ...current, profile: value.profile, model: value.model, syncStatus: value.syncStatus, catalogCount: value.catalogCount } : current);
-      if (value.syncError) setNotice(`LeetCode sync failed. Using saved data: ${value.syncError}`);
-      if (browserStorageFailed()) setNotice('This browser is blocking site storage, so your RickyLeet progress will be lost when this tab closes.');
-    } catch (error) { setNotice(String(error)); }
-    finally { setBusy(false); }
-  }, []);
+      if (value.syncError) notify(`LeetCode sync failed. Using saved data: ${value.syncError}`, 'warning');
+      if (browserStorageFailed()) notify('This browser is blocking site storage, so your RickyLeet progress will be lost when this tab closes.', 'warning');
+    } catch (error) { if (id === latestLoad.current) notify(errorText(error), 'error'); }
+    finally { if (id === latestLoad.current) { setLoading(false); setRefreshing(false); } }
+  }, [flip, notify]);
+
+  useLayoutEffect(() => flip.play(), [results, flip]);
 
   useEffect(() => { void (async () => {
     try {
       const initial = await bootstrap(); setData(initial); setDraft(initial.settings);
       await load({}, false); await load({}, true);
-    } catch (error) { setNotice(String(error)); }
-  })(); }, [load]);
+    } catch (error) { setBootFailed(true); notify(errorText(error), 'error'); }
+  })(); }, [load, notify]);
+
+  const applyFilters = (next: SearchFilters, delay = 0) => {
+    setFilters(next);
+    window.clearTimeout(searchTimer.current);
+    if (delay) searchTimer.current = window.setTimeout(() => void load(next), delay);
+    else void load(next);
+  };
+  const filterByTag = (tag: string) => {
+    applyFilters({ ...filters, tags: filters.tags?.[0] === tag ? [] : [tag] });
+    const controls = document.querySelector('.controls');
+    if (controls && controls.getBoundingClientRect().top < 0) document.querySelector('.discovery')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const sync = async () => {
-    setBusy(true);
+    setAction('sync');
     try {
       const status = await api<{ newSolves: number; error: string }>('/sync', 'POST');
       await load(filters);
-      setNotice(status.error ? `Saved data retained: ${status.error}` : `Sync complete. ${status.newSolves} new verified solves.`);
-    } catch (error) { setNotice(String(error)); }
-    finally { setBusy(false); }
+      if (status.error) notify(`Saved data retained: ${status.error}`, 'warning');
+      else notify(`Sync complete. ${status.newSolves} new verified solves.`, 'success');
+    } catch (error) { notify(errorText(error), 'error'); }
+    finally { setAction(null); }
   };
-  const feedback = async (slug: string, action: 'solved' | 'skipped') => {
-    try { await api('/feedback', 'POST', { slug, action }); await load(filters); setNotice(action === 'solved' ? data?.hosted ? 'Solve saved in this browser.' : 'Solve saved locally.' : 'Skipped for 30 days.'); }
-    catch (error) { setNotice(String(error)); }
+  // The row collapses right away; the list refreshes once the server has the change.
+  const feedback = async (slug: string, kind: Feedback) => {
+    setLeaving(current => new Map(current).set(slug, kind));
+    try {
+      await Promise.all([api('/feedback', 'POST', { slug, action: kind }), wait(360)]);
+      await load(filters);
+      notify(kind === 'solved' ? data?.hosted ? 'Solve saved in this browser.' : 'Solve saved locally.' : 'Skipped for 30 days.', 'success');
+    } catch (error) { notify(errorText(error), 'error'); }
+    finally { setLeaving(current => { const next = new Map(current); next.delete(slug); return next; }); }
   };
   const save = async () => {
     if (!draft) return;
-    setBusy(true);
+    setAction('save');
     try {
       const value = await saveSettings(draft); setDraft(value);
       const fresh = await bootstrap(); setData(fresh); setSettingsOpen(false);
-      setNotice('Profile settings saved.');
+      notify('Profile settings saved.', 'success');
       // Pull the saved username's LeetCode data now instead of waiting for the next refresh.
       await load(filters, true);
-    } catch (error) { setNotice(String(error)); }
-    finally { setBusy(false); }
+    } catch (error) { notify(errorText(error), 'error'); }
+    finally { setAction(null); }
   };
   const exportData = async () => {
     try {
       const url = URL.createObjectURL(new Blob([JSON.stringify(await api('/export', 'POST'), null, 2)], { type: 'application/json' }));
       const link = document.createElement('a'); link.href = url; link.download = 'rickyleet-export.json'; link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (error) { setNotice(String(error)); }
+    } catch (error) { notify(errorText(error), 'error'); }
   };
   const refreshCatalog = async () => {
     try {
@@ -89,43 +139,76 @@ function App() {
           if (!job.running) { window.clearInterval(poll); const fresh = await bootstrap(); setData(fresh); await load(filters); }
         } catch { window.clearInterval(poll); setCatalogStatus('Catalog refresh failed. Saved catalog is available.'); }
       }, 2000);
-    } catch (error) { setCatalogStatus(String(error)); }
+    } catch (error) { setCatalogStatus(errorText(error)); }
   };
   const submitSession = async () => {
-    setBusy(true);
+    setAction('session');
     try {
       const result = await api<{ hasSession: boolean; newSolves?: number }>('/session', 'POST', { session });
       setDraft(current => current && { ...current, hasSession: result.hasSession });
       await load(filters);
       const found = result.newSolves === undefined ? '' : ` ${result.newSolves} more solved problems identified.`;
-      setNotice(data?.hosted ? `Full history imported.${found} Your cookie was not saved.` : `Session saved locally.${found}`);
-    } catch (error) { await load(filters); setNotice(String(error)); }
-    finally { setSession(''); setBusy(false); }
+      notify(data?.hosted ? `Full history imported.${found} Your cookie was not saved.` : `Session saved locally.${found}`, 'success');
+    } catch (error) { await load(filters); notify(errorText(error), 'error'); }
+    finally { setSession(''); setAction(null); }
   };
+  const clearSession = () => void api('/session', 'POST', { session: '' }).then(() => notify('Saved session cleared.', 'success'), error => notify(errorText(error), 'error'));
   const importFile = async (file: File) => {
-    try { const slugs = parseImport(await file.text(), file.name); const result = await api<{ imported: number; ignored: number }>('/import', 'POST', { slugs }); await load(filters); setNotice(`Imported ${result.imported} solves; ${result.ignored} entries ignored.`); }
-    catch (error) { setNotice(String(error)); }
+    try {
+      const slugs = parseImport(await file.text(), file.name);
+      const result = await api<{ imported: number; ignored: number }>('/import', 'POST', { slugs });
+      await load(filters);
+      notify(`Imported ${result.imported} solves; ${result.ignored} entries ignored.`, 'success');
+    } catch (error) { notify(errorText(error), 'error'); }
   };
-  if (!data) return <div className="loading" role="status">Loading RickyLeet… {notice}</div>;
+
+  const toastView = <Toast toast={toast} onDismiss={dismissToast}/>;
+  if (!data) return <><AppSkeleton failed={bootFailed}/>{toastView}</>;
+
   const profile = results?.profile ?? data.profile;
   const status = results?.syncStatus ?? data.syncStatus;
-  const recommendations = results?.recommendations ?? [];
+  const recommendations = results?.recommendations ?? null;
   const incomplete = status.reportedSolved > status.verifiedSolved;
-  const practiceRange = [...new Set(recommendations.slice(0, 10).map(item => item.problem.difficulty))].sort((a, b) => ['Easy', 'Medium', 'Hard'].indexOf(a) - ['Easy', 'Medium', 'Hard'].indexOf(b)).join('–') || 'Building model';
+  const practiceRange = [...new Set((recommendations ?? []).slice(0, 10).map(item => item.problem.difficulty))].sort((a, b) => ['Easy', 'Medium', 'Hard'].indexOf(a) - ['Easy', 'Medium', 'Hard'].indexOf(b)).join('–') || 'Building model';
+  const filtered = hasFilters(filters);
+
   return <div className="app">
-    <header className="header"><div><h1>RickyLeet</h1><p>Choose the next problem with purpose.</p></div><div className="header-actions"><button className="button subtle" onClick={() => void sync()} disabled={busy || !data.settings.username}><RefreshCw size={16}/> Sync</button><button className="button subtle" onClick={() => setSettingsOpen(true)}><Settings2 size={16}/> Settings</button></div></header>
+    <div className={`top-progress${loading || busy ? ' active' : ''}`} aria-hidden="true"/>
+    <header className="header">
+      <div className="brand"><h1>RickyLeet</h1><p>Choose the next problem with purpose.</p></div>
+      <div className="header-actions">
+        <button className="button subtle" onClick={() => void sync()} disabled={busy || refreshing || !data.settings.username} aria-busy={action === 'sync'}>
+          <RefreshCw size={16} className={action === 'sync' ? 'spin' : ''}/><span>{action === 'sync' ? 'Syncing…' : 'Sync'}</span>
+        </button>
+        <button className="button subtle" onClick={openSettings}><Settings2 size={16} className="gear"/><span>Settings</span></button>
+      </div>
+    </header>
     <main className="workspace">
-      {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={15}/></button></div>}
-      <section className="summary" aria-label="Profile summary"><div><span className="label">PROFILE</span><strong>{profile.username || 'Add a username in Settings'}</strong></div><div><span className="label">VERIFIED SOLVES</span><strong>{status.verifiedSolved}</strong></div><div><span className="label">PRACTICE RANGE</span><strong>{practiceRange}</strong></div><div><span className="label">LAST SYNC</span><strong>{status.lastSync ? new Date(status.lastSync).toLocaleString() : 'Not yet synced'}</strong></div></section>
-      {incomplete && <p className="coverage" role="note">LeetCode reports {status.reportedSolved} solves; RickyLeet has identified {status.verifiedSolved}. LeetCode only shares your 20 most recent accepted submissions publicly. {data.hosted ? 'Import your full history with your session cookie in Settings' : 'Add your session cookie in Settings'} to identify the rest.</p>}
-      <section className="discovery"><div className="section-head"><div><span className="label">YOUR NEXT STEP</span><h2>Recommended problems</h2></div><button className="button primary" disabled={busy} onClick={() => void load(filters, true)}>{busy ? 'Updating…' : 'Refresh recommendations'}</button></div>
-        <div className="controls"><label className="search-field"><Search size={17}/><input aria-label="Search problems" placeholder="Search title, ID, or topic" value={filters.query ?? ''} onChange={e => setFilters({ ...filters, query: e.target.value })} onKeyDown={e => { if (e.key === 'Enter') void load(filters); }}/></label><select aria-label="Topic filter" value={filters.tags?.[0] ?? ''} onChange={e => { const next = { ...filters, tags: e.target.value ? [e.target.value] : [] }; setFilters(next); void load(next); }}><option value="">All topics</option>{data.tags.map(tag => <option key={tag} value={tag}>{tag}</option>)}</select><select aria-label="Difficulty filter" value={filters.difficulties?.[0] ?? ''} onChange={e => { const next = { ...filters, difficulties: e.target.value ? [e.target.value as Difficulty] : [] }; setFilters(next); void load(next); }}><option value="">All difficulties</option>{(['Easy','Medium','Hard'] as Difficulty[]).map(difficulty => <option key={difficulty}>{difficulty}</option>)}</select><button className="button subtle" onClick={() => void load(filters)}>Apply</button></div>
-        <div className="list-meta">{recommendations.length} unsolved suggestions from {data.catalogCount.toLocaleString()} cached problems</div>
-        <div className="problem-list">{recommendations.map(item => <article className="problem-row" key={item.problem.slug}><div className="problem-main"><div className="problem-heading"><span className="problem-id">#{item.problem.id}</span><h3>{item.problem.title}</h3><span className={`difficulty ${item.problem.difficulty.toLowerCase()}`}>{item.problem.difficulty}</span></div><div className="tags">{item.problem.tags.slice(0, 3).map(tag => <span key={tag}>{tag}</span>)}</div><p>{item.reason}</p></div><div className="row-actions"><a href={`https://leetcode.com/problems/${item.problem.slug}/`} target="_blank" rel="noopener noreferrer" aria-label={`Open ${item.problem.title} on LeetCode`}><ExternalLink size={16}/> Open</a><button onClick={() => void feedback(item.problem.slug, 'solved')}>Solved</button><button onClick={() => void feedback(item.problem.slug, 'skipped')}>Skip</button></div></article>)}</div>
-        {!recommendations.length && <div className="empty">{data.catalogCount ? 'No unsolved problems match these filters.' : 'Refresh the catalog in Settings to load problems.'}</div>}
+      <Summary username={profile.username} verified={status.verifiedSolved} practiceRange={practiceRange} lastSync={status.lastSync}/>
+      {incomplete && <p className="coverage" role="note">LeetCode reports {status.reportedSolved} solves; RickyLeet has identified {status.verifiedSolved}. LeetCode only shares your 20 most recent accepted submissions publicly. {data.hosted ? 'Import your full history with your session cookie in ' : 'Add your session cookie in '}<button className="inline-link" onClick={openSettings}>Settings</button> to identify the rest.</p>}
+      <section className="discovery">
+        <div className="section-head">
+          <div><span className="label">YOUR NEXT STEP</span><h2>Recommended problems</h2></div>
+          <button className="button primary" disabled={busy || refreshing} aria-busy={refreshing} onClick={() => void load(filters, true)}>
+            <RefreshCw size={15} className={refreshing ? 'spin' : ''}/>{refreshing ? 'Updating…' : 'Refresh recommendations'}
+          </button>
+        </div>
+        <Filters filters={filters} tags={data.tags} onChange={applyFilters}/>
+        <div className="list-meta">
+          <span key={recommendations ? `${recommendations.length}-${data.catalogCount}` : 'loading'} className="swap">
+            {recommendations ? `${recommendations.length} unsolved suggestions from ${data.catalogCount.toLocaleString()} cached problems` : 'Finding your next problems…'}
+          </span>
+          {filtered && <button className="link-button" onClick={() => applyFilters({})}><X size={13}/> Clear filters</button>}
+        </div>
+        <ProblemList items={recommendations} listRef={flip.ref} leaving={leaving} loading={loading} activeTag={filters.tags?.[0]} catalogEmpty={!data.catalogCount}
+          onFeedback={(slug, kind) => void feedback(slug, kind)} onTag={filterByTag} onClearFilters={filtered ? () => applyFilters({}) : undefined}/>
       </section>
     </main>
-    {settingsOpen && draft && <div className="dialog-backdrop" onClick={() => setSettingsOpen(false)}><section className="settings-dialog" role="dialog" aria-modal="true" aria-label="Settings" onClick={e => e.stopPropagation()}><div className="dialog-head"><h2>Settings</h2><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={19}/></button></div><label>LeetCode username<input value={draft.username} onChange={e => setDraft({ ...draft, username: e.target.value })} placeholder="your-username"/></label>{data.hosted && <p>Your username and progress are saved only in this browser. The server keeps nothing between requests, and other visitors never see your data.</p>}<div className="setting-actions"><button className="button primary" disabled={busy} onClick={() => void save()}>Save profile</button><button className="button subtle" disabled={busy || !draft.username} onClick={() => void sync()}>Sync now</button></div><hr/><h3>Problem catalog</h3>{data.hosted ? <p>This site includes a saved catalog of {data.catalogCount.toLocaleString()} problems.</p> : <><p>Metadata is cached locally. A refresh may take several minutes.</p><button className="button subtle" onClick={() => void refreshCatalog()}>Refresh catalog</button><span className="setting-note">{catalogStatus}</span></>}<hr/><h3>Complete solved history</h3><p>LeetCode only shares your 20 most recent accepted submissions publicly. To identify every solved problem, {data.hosted ? 'import your full history once with your session cookie' : 'provide your session cookie'}. You can also import solved slugs.</p><label className="upload button subtle">Import solved JSON or CSV<input type="file" accept=".json,.csv,.txt" onChange={e => { const file = e.target.files?.[0]; if (file) void importFile(file); e.target.value = ''; }}/></label><p className="warning">{data.hosted ? 'Security: a LEETCODE_SESSION cookie grants access to your LeetCode account. Here it is sent once over HTTPS, used only to read your solved problems and submissions, and then discarded. It is never saved on the server or in this browser. Log out of LeetCode afterwards to revoke it.' : 'Security: a LEETCODE_SESSION cookie grants account access. It is sent to this local server once, encrypted on disk, and sent only to LeetCode. Revoke it by logging out of LeetCode.'}</p><p>Find it while signed in to leetcode.com: open your browser's developer tools, then Application (Storage in Firefox) → Cookies → LEETCODE_SESSION.</p><label>Session cookie<input type="password" autoComplete="off" value={session} onChange={e => setSession(e.target.value)} placeholder={draft.hasSession ? 'Saved locally' : 'Optional'}/></label><div className="setting-actions"><button className="button subtle" disabled={busy || !session || (data.hosted && !data.settings.username)} onClick={() => void submitSession()}>{data.hosted ? 'Import full history' : 'Save cookie'}</button>{!data.hosted && <button className="button subtle" onClick={() => void api('/session', 'POST', { session: '' }).then(() => setNotice('Saved session cleared.'), error => setNotice(String(error)))}>Clear</button>}<button className="button subtle" onClick={() => void exportData()}>Export data</button></div></section></div>}
+    <SettingsPanel open={settingsOpen} onClose={closeSettings} hosted={data.hosted} savedUsername={data.settings.username} catalogCount={data.catalogCount} catalogStatus={catalogStatus}
+      draft={draft} onDraft={setDraft} session={session} onSession={setSession} action={action}
+      onSave={() => void save()} onSync={() => void sync()} onRefreshCatalog={() => void refreshCatalog()} onImport={file => void importFile(file)}
+      onSubmitSession={() => void submitSession()} onClearSession={clearSession} onExport={() => void exportData()}/>
+    {toastView}
   </div>;
 }
 
